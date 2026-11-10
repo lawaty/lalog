@@ -14,6 +14,12 @@ behind a design choice, see [`docs/decisions.md`](docs/decisions.md).
 
 ## [Unreleased]
 
+## [0.7.11] - 2026-11-11
+
+### Changed
+
+- Idle prompt now defaults to "I was away and came back"; "Yes, still working" is the second option.
+
 ## [0.7.10] - 2026-11-05
 
 ### Fixed

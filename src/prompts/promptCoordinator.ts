@@ -110,14 +110,14 @@ export class PromptCoordinator {
       const pick = await vscode.window.showQuickPick(
         [
           {
-            label: '$(check) Yes, still working',
-            description: 'keep tracking — this idle time counts as outside-VS-Code work',
-            choice: 'active' as const,
-          },
-          {
             label: '$(history) I was away and came back',
             description: 'trim the idle time since this prompt and keep tracking',
             choice: 'away' as const,
+          },
+          {
+            label: '$(check) Yes, still working',
+            description: 'keep tracking — this idle time counts as outside-VS-Code work',
+            choice: 'active' as const,
           },
           {
             label: '$(stop) No, end this session',
