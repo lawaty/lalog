@@ -14,6 +14,17 @@ behind a design choice, see [`docs/decisions.md`](docs/decisions.md).
 
 ## [Unreleased]
 
+## [0.7.12] - 2026-12-10
+
+### Fixed
+
+- **opencode processes that listen on a random loopback port are now discovered.** This includes `opencode serve` started without an explicit `--port`: LaLog reads the process's listening sockets (Linux `/proc`, macOS `lsof`) instead of skipping them.
+- **opencode activity now falls back to the session's last message when `/session/status`
+  returns an empty map.** It reads `GET /session/{id}/message?limit=1` and treats the
+  newest message by timestamp — a `user` message, or an `assistant` without
+  `time.completed` — as in-flight, so the idle prompt and stale close no longer fire
+  during a running opencode turn.
+
 ## [0.7.11] - 2026-11-11
 
 ### Changed

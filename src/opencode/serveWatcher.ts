@@ -440,6 +440,7 @@ export class ServeWatcher implements ServeActivityWatcher {
         break;
       }
     }
+    if (!isBusy) isBusy = await this.anySessionBusy(now);
     if (isBusy) {
       this.busyUntilTime = now + Math.max(this.nextDelayMs(), BUSY_MIN_WINDOW_MS);
     }
@@ -595,6 +596,33 @@ export class ServeWatcher implements ServeActivityWatcher {
     return parseSessionStatus(body);
   }
 
+  /** GET /session/{id}/message?limit=1: whether that session has an in-flight turn. */
+  private async fetchSessionBusy(id: string): Promise<boolean | null> {
+    const body = await this.fetchJson(`/session/${encodeURIComponent(id)}/message?limit=1`);
+    return parseMessageBusy(body);
+  }
+
+  /**
+   * Fallback busy signal for serves where `/session/status` always answers
+   * `{}` (opencode 1.19.5): ask each recently-tracked session for its last
+   * message, sequentially like the activity loop. Per-session failures
+   * (including `ServeGone`) degrade to "not busy"; `ServeStop` propagates.
+   */
+  private async anySessionBusy(now: number): Promise<boolean> {
+    const cutoff = now - this.discoveryMs;
+    for (const [id, obs] of this.seen) {
+      if (obs.updated < cutoff) continue;
+      try {
+        const busy = await this.fetchSessionBusy(id);
+        if (busy) return true;
+      } catch (e) {
+        if (e instanceof ServeStop) throw e;
+        continue;
+      }
+    }
+    return false;
+  }
+
   /**
    * One authenticated GET with a bounded timeout, parsed as JSON. 401/403 and a
    * non-JSON body are unrecoverable (`ServeStop`); everything else — 5xx, a
@@ -669,6 +697,63 @@ export function parseSessionStatus(body: unknown): SessionStatusMap {
     out[id] = status as { type?: string } | object;
   }
   return out;
+}
+
+/**
+ * Whether the last message of a session (the sole element of
+ * `GET /session/{id}/message?limit=1`) shows an in-flight turn: a trailing
+ * `user` message, or an `assistant` message with no `time.completed`.
+ * Returns `null` for any shape that cannot answer the question — never throws.
+ */
+export function parseMessageBusy(body: unknown): boolean | null {
+  if (!Array.isArray(body) || body.length === 0) return null;
+  // Pick the message to evaluate. On a version that honours `?limit=1` there is
+  // only one element; on one that ignores it we get the full chronological list
+  // and must pick the newest by `info.time.created` (falling back to `updated`),
+  // never `body[0]` (the oldest) or the last element.
+  let chosen: unknown;
+  if (body.length === 1) {
+    chosen = body[0];
+  } else {
+    let bestKey: number | null = null;
+    let bestEl: unknown = null;
+    let hasBest = false;
+    for (const el of body) {
+      if (!el || typeof el !== 'object' || Array.isArray(el)) continue;
+      const info = (el as Record<string, unknown>).info;
+      if (!info || typeof info !== 'object' || Array.isArray(info)) continue;
+      const time = (info as Record<string, unknown>).time;
+      if (!time || typeof time !== 'object' || Array.isArray(time)) continue;
+      const t = time as Record<string, unknown>;
+      const key =
+        typeof t.created === 'number'
+          ? t.created
+          : typeof t.updated === 'number'
+            ? t.updated
+            : null;
+      if (key === null) continue;
+      if (!hasBest || (bestKey !== null && key > bestKey)) {
+        bestKey = key;
+        bestEl = el;
+        hasBest = true;
+      }
+    }
+    if (!hasBest) return null;
+    chosen = bestEl;
+  }
+  if (!chosen || typeof chosen !== 'object' || Array.isArray(chosen)) return null;
+  const info = (chosen as Record<string, unknown>).info;
+  if (!info || typeof info !== 'object' || Array.isArray(info)) return null;
+  const role = (info as Record<string, unknown>).role;
+  if (typeof role !== 'string') return null;
+  if (role === 'user') return true;
+  if (role === 'assistant') {
+    const time = (info as Record<string, unknown>).time;
+    if (!time || typeof time !== 'object' || Array.isArray(time)) return null;
+    const completed = (time as Record<string, unknown>).completed;
+    return typeof completed !== 'number';
+  }
+  return null;
 }
 
 /**

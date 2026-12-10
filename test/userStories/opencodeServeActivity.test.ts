@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { ServeWatcher, parseSessionStatus } from '../../src/opencode/serveWatcher';
+import { ServeWatcher, parseSessionStatus, parseMessageBusy } from '../../src/opencode/serveWatcher';
 import type { ServeLifecycle } from '../../src/opencode/serveWatcher';
 import type { DiscoveredServe, ExitInfo, OwnedServe, SpawnOptions } from '../../src/opencode/serveProcess';
 import { opencodePollMs, opencodeSlowPollMs, opencodeDiscoveryMs, thresholdsMs, readOpencodeActivityConfig } from '../../src/core/config';
@@ -67,6 +67,16 @@ function isStatusUrl(url: string): boolean {
   return /\/session\/status$/.test(url);
 }
 
+/** `/session/{id}/message?limit=1` — the fallback busy probe; null otherwise. */
+function messageSessionId(url: string): string | null {
+  const m = /\/session\/([^/?#]+)\/message(?:\?|#|$)/.exec(url);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
+function isMessageUrl(url: string): boolean {
+  return messageSessionId(url) !== null;
+}
+
 /**
  * Injected fetch: never touches the network, just replays scripted replies.
  * `reply(call)` is consulted per request, so the script keeps counting requests
@@ -91,18 +101,29 @@ function isStatusUrl(url: string): boolean {
  * deliberately: the endpoint has two failure contracts — a `404` degrades, an
  * auth failure or a malformed body stops the watcher — and neither is reachable
  * from a hook that can only return a body.
+ *
+ * **`/session/{id}/message?limit=1` is answered out of band the same way**,
+ * from `messageReply`, recorded in `messageUrls`, and never touches the script
+ * or `urls` — for the same reason: the fallback probe runs whenever the status
+ * map reports nothing busy, so counting it in `urls` would shift every scripted
+ * reply and every request-count assertion. Its default reply is a finished
+ * assistant message (not busy), preserving the pre-fallback behaviour of every
+ * existing test; tests for the fallback script it explicitly.
  */
 function fakeFetch(
   reply: (call: number) => FakeReply,
-  statusReply?: () => FakeReply
+  statusReply?: () => FakeReply,
+  messageReply?: (id: string) => FakeReply
 ): {
   fetchImpl: typeof fetch;
   urls: string[];
   statusUrls: string[];
+  messageUrls: string[];
   calls: () => number;
 } {
   const urls: string[] = [];
   const statusUrls: string[] = [];
+  const messageUrls: string[] = [];
   const impl = async (url: string) => {
     const target = String(url);
     // Before `reply(urls.length)`: the probe consumes no script index and
@@ -110,6 +131,20 @@ function fakeFetch(
     if (isStatusUrl(target)) {
       statusUrls.push(target);
       const s = statusReply ? statusReply() : { body: {} };
+      if (s.error) throw s.error;
+      const code = s.status ?? 200;
+      return {
+        ok: code >= 200 && code < 300,
+        status: code,
+        json: async () => s.body,
+      };
+    }
+    const msgId = messageSessionId(target);
+    if (msgId !== null) {
+      messageUrls.push(target);
+      const s = messageReply
+        ? messageReply(msgId)
+        : { body: [{ info: { role: 'assistant', time: { completed: 123 } }, parts: [] }] };
       if (s.error) throw s.error;
       const code = s.status ?? 200;
       return {
@@ -138,6 +173,7 @@ function fakeFetch(
     fetchImpl: impl as unknown as typeof fetch,
     urls,
     statusUrls,
+    messageUrls,
     calls: () => urls.length,
   };
 }
@@ -149,6 +185,7 @@ interface WatcherHarness {
   calls: () => number;
   urls: string[];
   statusUrls: string[];
+  messageUrls: string[];
 }
 
 interface WatcherExtras {
@@ -163,13 +200,15 @@ interface WatcherExtras {
   lifecycle?: ServeLifecycle;
   /** Reply for the `GET /session/status` probe; `{}` (nothing busy) by default. */
   statusReply?: () => FakeReply;
+  /** Reply for the `GET /session/{id}/message?limit=1` fallback probe; a finished assistant message by default. */
+  messageReply?: (id: string) => FakeReply;
 }
 
 function makeWatcher(
   reply: (call: number) => FakeReply,
   opts: WatcherExtras = {}
 ): WatcherHarness {
-  const fake = fakeFetch(reply, opts.statusReply);
+  const fake = fakeFetch(reply, opts.statusReply, opts.messageReply);
   const events: number[] = [];
   const warnings: string[] = [];
   const w = new ServeWatcher({
@@ -194,6 +233,7 @@ function makeWatcher(
     calls: fake.calls,
     urls: fake.urls,
     statusUrls: fake.statusUrls,
+    messageUrls: fake.messageUrls,
   };
 }
 
@@ -273,6 +313,138 @@ test('US-7.2 · status response parsing', () => {
     }),
     { s1: { type: 'busy' }, s2: {}, s4: { type: 'idle' } }
   );
+});
+
+test('US-7.2 · message response parsing (parseMessageBusy)', () => {
+  // user → in-flight turn
+  assert.equal(parseMessageBusy([{ info: { role: 'user' }, parts: [] }]), true);
+  // assistant without time.completed → in-flight turn
+  assert.equal(parseMessageBusy([{ info: { role: 'assistant' }, parts: [] }]), null);
+  assert.equal(
+    parseMessageBusy([{ info: { role: 'assistant', time: { created: 1 } }, parts: [] }]),
+    true
+  );
+  // assistant with time.completed → finished
+  assert.equal(
+    parseMessageBusy([{ info: { role: 'assistant', time: { completed: 123 } }, parts: [] }]),
+    false
+  );
+  // empty / invalid → null, never throws
+  assert.equal(parseMessageBusy([]), null);
+  assert.equal(parseMessageBusy(null), null);
+  assert.equal(parseMessageBusy(undefined), null);
+  assert.equal(parseMessageBusy('not-an-array'), null);
+  assert.equal(parseMessageBusy({}), null);
+  assert.equal(parseMessageBusy([null]), null);
+  assert.equal(parseMessageBusy([{}]), null);
+  assert.equal(parseMessageBusy([{ info: {} }]), null);
+  assert.equal(parseMessageBusy([{ info: { role: 42 } }]), null);
+  assert.equal(parseMessageBusy([{ info: { role: 'system' } }]), null);
+});
+
+test('US-7.2 · parseMessageBusy multi-element picks newest message', () => {
+  // newest assistant (created:2) picked → in-flight (no completed)
+  assert.equal(
+    parseMessageBusy([
+      { info: { role: 'user', time: { created: 1 } }, parts: [] },
+      { info: { role: 'assistant', time: { created: 2 } }, parts: [] },
+    ]),
+    true
+  );
+  // newest assistant has completed → finished
+  assert.equal(
+    parseMessageBusy([
+      { info: { role: 'user', time: { created: 1 } }, parts: [] },
+      { info: { role: 'assistant', time: { created: 2, completed: 3 } }, parts: [] },
+    ]),
+    false
+  );
+  // newest uses time.updated instead of created
+  assert.equal(
+    parseMessageBusy([
+      { info: { role: 'user', time: { created: 1 } }, parts: [] },
+      { info: { role: 'assistant', time: { updated: 2 } }, parts: [] },
+    ]),
+    true
+  );
+  // no numeric times on any element → null
+  assert.equal(
+    parseMessageBusy([
+      { info: { role: 'user' }, parts: [] },
+      { info: { role: 'assistant' }, parts: [] },
+    ]),
+    null
+  );
+  // assistant with no time object → null
+  assert.equal(parseMessageBusy([{ info: { role: 'assistant' } }]), null);
+});
+
+test('US-7.2 · busyUntil() is re-armed from the last message when /session/status is empty', async (t) => {
+  enableTimers(t);
+  const { w, messageUrls } = makeWatcher(() => ({ body: [entry('s1', ROOT, RECENT)] }), {
+    // opencode 1.19.5: /session/status always answers {}
+    statusReply: () => ({ body: {} }),
+    messageReply: () => ({ body: [{ info: { role: 'assistant', time: { created: 1 } }, parts: [] }] }),
+  });
+  w.start();
+  await step(t, 0); // baseline tick also consults the fallback
+  assert.ok(messageUrls.length >= 1, 'the message fallback was consulted');
+  assert.ok(w.busyUntil() > Date.now(), 'busyUntil should be armed by the in-flight assistant message');
+  w.dispose();
+});
+
+test('US-7.2 · a finished assistant message does not arm busyUntil() or falsely emit activity', async (t) => {
+  enableTimers(t);
+  const { w, events } = makeWatcher(() => ({ body: [entry('s1', ROOT, RECENT)] }), {
+    statusReply: () => ({ body: {} }),
+    messageReply: () => ({
+      body: [{ info: { role: 'assistant', time: { completed: 123 } }, parts: [] }],
+    }),
+  });
+  w.start();
+  await step(t, 0); // baseline
+  assert.equal(w.busyUntil(), 0);
+  await step(t); // still finished, no bump
+  assert.equal(w.busyUntil(), 0, 'a completed assistant message is not busy');
+  assert.deepEqual(events, [], 'onActivity is not falsely triggered');
+  w.dispose();
+});
+
+test('US-7.2 · a non-empty /session/status still arms busy without the message endpoint', async (t) => {
+  enableTimers(t);
+  const { w, messageUrls } = makeWatcher(() => ({ body: [entry('s1', ROOT, RECENT)] }), {
+    statusReply: () => ({ body: { s1: { type: 'busy' } } }),
+    // Even if the message endpoint would say "not busy", it must not be needed.
+    messageReply: () => ({
+      body: [{ info: { role: 'assistant', time: { completed: 123 } }, parts: [] }],
+    }),
+  });
+  w.start();
+  await step(t, 0);
+  assert.ok(w.busyUntil() > Date.now(), 'busyUntil armed from /session/status alone');
+  assert.equal(messageUrls.length, 0, 'the message fallback is not consulted when status reports busy');
+  w.dispose();
+});
+
+test('US-7.2 · a 404 on the message fallback degrades: no busy signal, observation continues', async (t) => {
+  enableTimers(t);
+  const { w, events, warnings } = makeWatcher(
+    (call) => ({ body: [entry('s1', ROOT, call === 0 ? RECENT : BUMPED)] }),
+    {
+      slowMs: POLL_MS,
+      statusReply: () => ({ body: {} }),
+      messageReply: () => ({ status: 404 }),
+    }
+  );
+  w.start();
+  await step(t, 0); // baseline
+  assert.equal(w.busyUntil(), 0);
+  await step(t); // a bump is still observed despite the missing message endpoint
+  assert.equal(events.length, 1, 'observation continues');
+  assert.equal(w.busyUntil(), 0);
+  assert.deepEqual(warnings, [], 'a missing message endpoint is not a warning');
+  assert.equal(w.armed, true, 'the watcher is still polling');
+  w.dispose();
 });
 
 test('US-7.2 · busyUntil() is re-armed when a tracked session is busy', async (t) => {
@@ -937,6 +1109,17 @@ test('US-7.2 · enabled: the composition root polls the configured URL and recor
   globalThis.fetch = ((url: string) => {
     const target = String(url);
     calls.push(target);
+    // The fallback busy probe and the status probe answer their own shapes.
+    if (isMessageUrl(target)) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => [{ info: { role: 'assistant', time: { completed: 123 } }, parts: [] }],
+      });
+    }
+    if (isStatusUrl(target)) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+    }
     // Same shape the real server answers with: the list for `/session`, the one
     // session for `/session/{id}`. The session bumps once, then stands still.
     const perSession = singleSessionId(target) !== null;
@@ -1448,10 +1631,22 @@ test('US-7.2 · a tick issues its requests one at a time, never a parallel fan-o
     const target = String(url);
     open += 1;
     maxOpen = Math.max(maxOpen, open);
-    urls.push(target);
+    // The message fallback probe is answered out of band (like the status
+    // probe in `fakeFetch`): it must not shift the `urls` sequence this test
+    // pins, but it still goes through the open/maxOpen accounting below, so
+    // its sequentiality is covered too.
+    const isMsg = isMessageUrl(target);
+    if (!isMsg) urls.push(target);
     await flush(); // any sibling request would start inside this window
     open -= 1;
     if (isStatusUrl(target)) return { ok: true, status: 200, json: async () => ({}) };
+    if (isMsg) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ info: { role: 'assistant', time: { completed: 123 } }, parts: [] }],
+      };
+    }
     const id = singleSessionId(target);
     const one = list.find((e) => (e as { id: string }).id === id);
     return { ok: true, status: 200, json: async () => (id ? one : list) };
@@ -1466,12 +1661,14 @@ test('US-7.2 · a tick issues its requests one at a time, never a parallel fan-o
   });
   w.start();
   await step(t, 0);
-  // Tick 1 (the discovery list, then the status map) arms its timer only once
-  // that chain has settled, and the clock can outrun it — so the activity tick
-  // may land one or two intervals later than exactly POLL_MS. It cannot be
-  // missed though: each interval is a real `step`, and the deepEqual below
-  // pins the order and the count.
-  for (let i = 0; i < 4 && urls.length < 6; i++) await step(t, POLL_MS);
+  // Tick 1 (the discovery list, then the status map, then the message fallback
+  // probes) arms its timer only once that chain has settled, and the clock can
+  // outrun it — so the activity tick may land one or two intervals later than
+  // exactly POLL_MS. It cannot be missed though: each interval is a real
+  // `step`, and the deepEqual below pins the order and the count. The bound is
+  // generous because each fetch in this mock waits a `flush()`, so the longer
+  // fallback chain needs more steps to settle before tick 2 can start.
+  for (let i = 0; i < 12 && urls.length < 6; i++) await step(t, POLL_MS);
   await waitFor(() => urls.length === 6);
   assert.equal(maxOpen, 1, 'never two requests in flight at once on an already-busy server');
   assert.deepEqual(urls, [

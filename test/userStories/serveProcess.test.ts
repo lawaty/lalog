@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import {
   discoverServe,
   parseListeningUrl,
+  parseProcNetListenPorts,
   parseServeCmdline,
   spawnServe,
   stopServe,
@@ -119,14 +120,43 @@ test('US-7.2 · an opencode server command line is recognized and its port extra
   assert.equal(parseServeCmdline('/usr/local/bin/opencode serve --port 8080 --hostname 127.0.0.1')?.port, 8080);
 });
 
-test('US-7.2 · anything that is not an opencode server is not a candidate', () => {
-  assert.equal(parseServeCmdline('opencode run --model opencode/x --format json'), null, 'no --port');
-  assert.equal(parseServeCmdline('opencode --model opencode/big-pickle'), null, 'the TUI itself');
+test('US-7.2 · an opencode process without --port still parses, with port null', () => {
+  // opencode is opencode, even when it is a run/TUI invocation or a serve with a
+  // bad port: the binary matches, so the port is null rather than the whole
+  // thing being rejected as "not opencode".
+  assert.deepEqual(parseServeCmdline('opencode run --model opencode/x --format json'), {
+    port: null,
+    hostname: null,
+  });
+  assert.deepEqual(parseServeCmdline('opencode --model opencode/big-pickle'), {
+    port: null,
+    hostname: null,
+  });
+  assert.deepEqual(parseServeCmdline('opencode serve --port abc'), { port: null, hostname: null });
+  assert.deepEqual(parseServeCmdline('opencode serve --port 99999'), { port: null, hostname: null });
+  // --hostname is still picked up when there is no port.
+  assert.deepEqual(parseServeCmdline('opencode serve --hostname 127.0.0.1'), {
+    port: null,
+    hostname: '127.0.0.1',
+  });
+});
+
+test('US-7.2 · anything that is not an opencode process is not a candidate', () => {
   assert.equal(parseServeCmdline('/usr/bin/vim notes.txt'), null, 'unrelated process');
-  assert.equal(parseServeCmdline('opencode serve --port abc'), null, 'malformed port');
-  assert.equal(parseServeCmdline('opencode serve --port 99999'), null, 'out of range');
-  assert.equal(parseServeCmdline(''), null);
+  assert.equal(parseServeCmdline(''), null, 'empty cmdline');
   assert.equal(parseServeCmdline('node /x/opencode-serve.js --port 1'), null, 'not the opencode binary');
+});
+
+test('US-7.2 · parseServeCmdline anchors the gate to argv[0] basename', () => {
+  assert.equal(parseServeCmdline('grep opencode foo'), null);
+  assert.equal(parseServeCmdline('cat docs/opencode notes'), null);
+  assert.equal(parseServeCmdline('my-tool --project opencode'), null);
+  assert.equal(parseServeCmdline('node /x/opencode-serve.js --port 1'), null);
+  assert.deepEqual(parseServeCmdline('/home/lawaty/.opencode/bin/opencode serve --hostname 127.0.0.1'), {
+    port: null,
+    hostname: '127.0.0.1',
+  });
+  assert.deepEqual(parseServeCmdline('opencode.exe serve --port 8080'), { port: 8080, hostname: null });
 });
 
 test('US-7.2 · the announced listening url is parsed, and only on loopback', () => {
@@ -225,6 +255,131 @@ test('US-7.2 · discovery fails silently and yields nothing in every failure mod
     'verification needs auth LaLog does not have'
   );
   assert.equal(ok.urls.length, 0);
+});
+
+test('US-7.2 · discovery finds a serve started without --port via readListenPorts', async () => {
+  // opencode serve --hostname 127.0.0.1 with no --port: opencode picks a random
+  // loopback port, so discovery must ask readListenPorts and verify it.
+  const procs: ProcessInfo[] = [
+    { pid: 10, cmdline: '/sbin/init' },
+    { pid: 99, cmdline: 'opencode serve --hostname 127.0.0.1' },
+  ];
+  const fake = fakeFetch((url) => ({ status: url.includes(':41234') ? 200 : 404 }));
+  const found = await discoverServe([ROOT], {
+    listPids: async () => procs,
+    readCwd: async () => ROOT,
+    readListenPorts: async () => [41234],
+    fetchImpl: fake.fetchImpl,
+  });
+  assert.deepEqual(found, { pid: 99, url: 'http://127.0.0.1:41234', owned: false });
+  assert.deepEqual(fake.urls, ['http://127.0.0.1:41234/session'], 'exactly one verification request');
+});
+
+test('US-7.2 · discovery still honors an explicit --port (regression)', async () => {
+  const procs: ProcessInfo[] = [
+    { pid: 99, cmdline: 'opencode --port 41234' },
+    { pid: 100, cmdline: 'opencode serve --hostname 127.0.0.1' },
+  ];
+  const fake = fakeFetch((url) => ({ status: url.includes('41234') ? 200 : 404 }));
+  let listenPortsCalls = 0;
+  const found = await discoverServe([ROOT], {
+    listPids: async () => procs,
+    readCwd: async () => ROOT,
+    readListenPorts: async () => {
+      listenPortsCalls += 1;
+      return [9999];
+    },
+    fetchImpl: fake.fetchImpl,
+  });
+  assert.deepEqual(found, { pid: 99, url: 'http://127.0.0.1:41234', owned: false });
+  assert.equal(listenPortsCalls, 0, 'explicit --port means readListenPorts is never consulted');
+  assert.deepEqual(fake.urls, ['http://127.0.0.1:41234/session']);
+});
+
+test('US-7.2 · a non-opencode process is ignored even when it listens', async () => {
+  const procs: ProcessInfo[] = [{ pid: 99, cmdline: '/usr/bin/nginx' }];
+  const fake = fakeFetch(() => ({ status: 200 }));
+  let listenPortsCalls = 0;
+  const found = await discoverServe([ROOT], {
+    listPids: async () => procs,
+    readCwd: async () => ROOT,
+    readListenPorts: async () => {
+      listenPortsCalls += 1;
+      return [41234];
+    },
+    fetchImpl: fake.fetchImpl,
+  });
+  assert.equal(found, null);
+  assert.equal(listenPortsCalls, 0, 'not an opencode process: never consult readListenPorts');
+  assert.deepEqual(fake.urls, []);
+});
+
+test('US-7.2 · a serve whose cwd is outside every root is ignored', async () => {
+  const procs: ProcessInfo[] = [{ pid: 99, cmdline: 'opencode serve --hostname 127.0.0.1' }];
+  const fake = fakeFetch(() => ({ status: 200 }));
+  let listenPortsCalls = 0;
+  const found = await discoverServe([ROOT], {
+    listPids: async () => procs,
+    readCwd: async () => '/elsewhere',
+    readListenPorts: async () => {
+      listenPortsCalls += 1;
+      return [41234];
+    },
+    fetchImpl: fake.fetchImpl,
+  });
+  assert.equal(found, null);
+  assert.equal(listenPortsCalls, 0, 'cwd never matched a root: ports never read');
+  assert.deepEqual(fake.urls, []);
+});
+
+// ---------------------------------------------------------------------------
+// /proc/net(tcp|tcp6) parsing
+// ---------------------------------------------------------------------------
+
+test('parseProcNetListenPorts matches LISTEN rows by inode across fields[9..]', () => {
+  // An idealized/trimmed 16-field row (not byte-verbatim): inode 1784216 sits at fields[9],
+  // port 0x951D = 38173.
+  const realRow =
+    '10: 0100007F:951D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1784216 1 00000000ddfd838b 99 0 0 10 0';
+  assert.deepEqual(parseProcNetListenPorts(realRow, new Set(['1784216'])), [38173]);
+
+  // Older kernel: fewer columns, the inode still lands at index 9.
+  const oldRow = '10: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 12345';
+  assert.deepEqual(parseProcNetListenPorts(oldRow, new Set(['12345'])), [8080]);
+
+  // A header line and short lines are skipped.
+  assert.deepEqual(
+    parseProcNetListenPorts('sl  local_address rem_address   st tx_queue rx_queue tr uid timeout inode\n' + oldRow, new Set(['12345'])),
+    [8080],
+    'header does not break parsing'
+  );
+  assert.deepEqual(parseProcNetListenPorts('10: 0100007F:1F90 0A', new Set(['12345'])), [], 'short line skipped');
+
+  // Non-LISTEN state (06 = ESTABLISHED) is ignored even with a matching inode.
+  const established = '10: 0100007F:1F90 0100007F:1F91 06 00000000:00000000 00:00000000 00000000 1000 0 12345';
+  assert.deepEqual(parseProcNetListenPorts(established, new Set(['12345'])), [], 'state 06 ignored');
+
+  // A row whose inode is not in the set is ignored.
+  assert.deepEqual(parseProcNetListenPorts(oldRow, new Set(['99999'])), [], 'unknown inode ignored');
+
+  // Ports are unique across tcp and tcp6 text.
+  assert.deepEqual(
+    parseProcNetListenPorts(oldRow + '\n' + oldRow, new Set(['12345'])),
+    [8080],
+    'duplicates collapsed'
+  );
+});
+
+test('parseProcNetListenPorts handles byte-verbatim rows with leading spaces', () => {
+  // Real /proc/net/tcp rows are right-aligned and begin with spaces before the
+  // slot number. Three leading spaces before the slot number.
+  const tcpRow =
+    '   0: 0100007F:951D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1784216 1 00000000ddfd838b 99 0 0 10 0';
+  assert.deepEqual(parseProcNetListenPorts(tcpRow, new Set(['1784216'])), [38173]);
+
+  const tcp6Row =
+    '   0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 12345';
+  assert.deepEqual(parseProcNetListenPorts(tcp6Row, new Set(['12345'])), [8080]);
 });
 
 // ---------------------------------------------------------------------------

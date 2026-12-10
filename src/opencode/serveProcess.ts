@@ -76,6 +76,11 @@ export interface ServeProcessDeps {
   listPids?: () => Promise<ProcessInfo[]>;
   /** A pid's working directory; `null`/throw ⇒ that pid is skipped. */
   readCwd?: (pid: number) => Promise<string | null>;
+  /**
+   * A pid's listening TCP ports. `null`/throw ⇒ discovery falls back to the
+   * cmdline's `--port` only. Must never throw.
+   */
+  readListenPorts?: (pid: number) => Promise<number[]>;
   spawnChild?: (cmd: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => ChildHandle;
   /** `ps`/`lsof` runner, resolving stdout. Rejecting ⇒ best-effort gives up. */
   execCmd?: (cmd: string, args: string[]) => Promise<string>;
@@ -134,21 +139,24 @@ export class ServeProcessError extends Error {
 // ---------------------------------------------------------------------------
 
 export interface ServeCmdline {
-  port: number;
+  /** `null` when opencode was started without an explicit `--port`. */
+  port: number | null;
   /** `--hostname` as given, or `null` when opencode was not told one. */
   hostname: string | null;
 }
 
 /**
- * Recognize an opencode **server** command line. A `--port` flag is the marker
- * (that is how `ps` shows one), the binary must be opencode, and the port must
- * be a real one. Anything else — a TUI process, `opencode run`, garbage — is
- * `null`.
+ * Recognize an opencode **server** command line. The binary must be opencode
+ * (that is the gate: anything else is `null`). A `--port` flag is not required
+ * — opencode picks a random loopback port when none is given, and those serves
+ * are discovered through `readListenPorts` instead. Anything else — a TUI
+ * process, `opencode run`, garbage — is `null`.
  */
 export function parseServeCmdline(cmdline: string): ServeCmdline | null {
   // The binary itself must be opencode — `node /x/opencode-serve.js` is not it.
-  if (!/(^|[\s/\\])opencode(\s|$)/i.test(cmdline ?? '')) return null;
-  const tokens = cmdline.split(/\s+/);
+  const tokens = (cmdline ?? '').trim().split(/\s+/);
+  const base = (tokens[0] ?? '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  if (base !== 'opencode' && base !== 'opencode.exe') return null;
   let port: number | null = null;
   let hostname: string | null = null;
   for (let i = 0; i < tokens.length; i++) {
@@ -165,7 +173,6 @@ export function parseServeCmdline(cmdline: string): ServeCmdline | null {
       hostname = token.slice('--hostname='.length);
     }
   }
-  if (port === null) return null;
   return { port, hostname };
 }
 
@@ -182,6 +189,7 @@ export async function discoverServe(
   if (normalized.length === 0) return null;
   const list = deps.listPids ?? defaultListPids;
   const cwd = deps.readCwd ?? defaultReadCwd;
+  const readListenPorts = deps.readListenPorts ?? defaultReadListenPorts;
 
   let processes: ProcessInfo[];
   try {
@@ -203,8 +211,16 @@ export async function discoverServe(
       dir = null;
     }
     if (!dir || !underAnyRoot(dir, normalized)) continue;
-    const url = `http://${LOOPBACK_HOST}:${parsed.port}`;
-    if (await verifyEndpoint(url, deps)) return { pid: proc.pid, url, owned: false };
+    // An explicit `--port` is authoritative; otherwise probe every port the
+    // process is actually listening on (opencode picks a random one otherwise).
+    const candidatePorts = parsed.port !== null ? [parsed.port] : await readListenPorts(proc.pid);
+    const seenPorts = new Set<number>();
+    for (const port of candidatePorts) {
+      if (seenPorts.has(port)) continue;
+      seenPorts.add(port);
+      const url = `http://${LOOPBACK_HOST}:${port}`;
+      if (await verifyEndpoint(url, deps)) return { pid: proc.pid, url, owned: false };
+    }
   }
   return null;
 }
@@ -467,7 +483,24 @@ async function probeSessions(
 
 /** Discovery verification: one request, boolean answer, no retention. */
 async function verifyEndpoint(url: string, deps: ServeProcessDeps): Promise<boolean> {
-  return (await probeSessions(url, 'opencode', '', deps)) === 'ok';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), deps.probeTimeoutMs ?? PROBE_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const res = await callFetch(`${url}/session`, headersFor('opencode', ''), controller.signal, deps);
+    if (!res.ok) return false; // non-200: not a serve worth adopting
+    let body: unknown;
+    try {
+      body = await res.json();
+    } catch {
+      return false; // non-JSON body
+    }
+    return Array.isArray(body); // /session must answer with a list of sessions
+  } catch {
+    return false; // refused, timeout, anything else: never throw
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function callFetch(
@@ -561,6 +594,101 @@ async function defaultReadCwd(pid: number): Promise<string | null> {
   // Windows has no cheap cwd lookup: discovery finds nothing, silently, and the
   // caller falls back to the configured url or to spawning.
   return null;
+}
+
+/** Discover a process's listening TCP ports. Never throws: any error ⇒ []. */
+async function defaultReadListenPorts(pid: number): Promise<number[]> {
+  try {
+    return process.platform === 'linux' ? await procListenPorts(pid) : await lsofListenPorts(pid);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Parse LISTEN rows from `/proc/net/tcp` (or `/proc/net/tcp6`) text and return
+ * the unique local ports whose socket inode is in `inodes`.
+ *
+ * The inode is matched against `fields.slice(9)`, never at a fixed index:
+ * newer kernels append extra trailing columns, so `fields[11]` is not reliable.
+ * Never throws: short lines, non-LISTEN states, unknown inodes, and unparseable
+ * ports are all silently skipped.
+ */
+export function parseProcNetListenPorts(text: string, inodes: Set<string>): number[] {
+  const ports = new Set<number>();
+  for (const line of text.split('\n')) {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length < 10) continue; // header fragment or malformed row
+    if (fields[3] !== '0A') continue; // not LISTEN
+    let mine = false;
+    for (let i = 9; i < fields.length && !mine; i++) {
+      if (inodes.has(fields[i])) mine = true;
+    }
+    if (!mine) continue; // not one of this pid's sockets
+    const local = fields[1];
+    const colon = local.lastIndexOf(':');
+    if (colon < 0) continue;
+    const port = Number.parseInt(local.slice(colon + 1), 16);
+    if (Number.isFinite(port) && port > 0 && port <= 65535) ports.add(port);
+  }
+  return [...ports];
+}
+
+/** Linux: /proc/<pid>/fd/* socket inodes ∩ /proc/net(tcp|tcp6) LISTEN rows. */
+async function procListenPorts(pid: number): Promise<number[]> {
+  let fds: string[];
+  try {
+    fds = await fs.promises.readdir(`/proc/${pid}/fd`);
+  } catch {
+    return []; // /proc/<pid>/fd is not readable
+  }
+  const inodes = new Set<string>();
+  for (const fd of fds) {
+    let target: string;
+    try {
+      target = await fs.promises.readlink(`/proc/${pid}/fd/${fd}`);
+    } catch {
+      continue; // fd vanished mid-iteration
+    }
+    const match = /^socket:\[(\d+)\]$/.exec(target);
+    if (match) inodes.add(match[1]);
+  }
+  const texts: string[] = [];
+  try {
+    texts.push(await fs.promises.readFile('/proc/net/tcp', 'utf8'));
+  } catch {
+    return []; // /proc/net/tcp is not readable
+  }
+  try {
+    texts.push(await fs.promises.readFile('/proc/net/tcp6', 'utf8'));
+  } catch {
+    /* tcp6 may not exist on older kernels */
+  }
+  const ports = new Set<number>();
+  for (const text of texts) {
+    for (const port of parseProcNetListenPorts(text, inodes)) ports.add(port);
+  }
+  return [...ports];
+}
+
+/** darwin/other: `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN`. */
+async function lsofListenPorts(pid: number): Promise<number[]> {
+  let stdout: string;
+  try {
+    stdout = await defaultExec('lsof', ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN']);
+  } catch {
+    return []; // lsof missing, or the pid is not ours
+  }
+  const ports = new Set<number>();
+  // NAME-like address:port tokens: 127.0.0.1:PORT, *:PORT, [::1]:PORT
+  const token = /(?:^|\s)(\*|\[[^\]]+\]|(?:\d{1,3}\.){3}\d{1,3}):(\d+)/g;
+  for (const line of stdout.split('\n')) {
+    const matches = [...line.matchAll(token)];
+    if (matches.length === 0) continue;
+    const port = Number(matches[matches.length - 1][2]);
+    if (Number.isFinite(port) && port > 0 && port <= 65535) ports.add(port);
+  }
+  return [...ports];
 }
 
 function defaultSpawnChild(
